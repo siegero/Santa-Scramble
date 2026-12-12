@@ -29,6 +29,8 @@ Then open http://localhost:3000/.
 
 To build for production, run `npm run build`. The output goes in `dist/`, and `npm run preview` serves it.
 
+To publish the game on a website with nginx, see [docs/hosting.md](docs/hosting.md).
+
 ## Performance readout
 
 Add `?debug` to the address (for example http://localhost:3000/?debug) to show frames per second, draw calls, scene objects and loaded textures in the bottom-left corner. It works in every build and stays hidden without the parameter.
