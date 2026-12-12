@@ -73,6 +73,7 @@ const LoadingScreen: React.FC<{ progress: number }> = ({ progress }) => {
 const App: React.FC = () => {
   const [score, setScore] = useState(0);
   const [lives, setLives] = useState(3);
+  const [level, setLevel] = useState(1);
   const [highScore, setHighScore] = useState(1440);
   const [gameOver, setGameOver] = useState(false);
   const [resetTrigger, setResetTrigger] = useState(0);
@@ -111,6 +112,7 @@ const App: React.FC = () => {
     setGameOver(false);
     setScore(0);
     setLives(3);
+    setLevel(1);
     setResetTrigger(prev => prev + 1);
   };
 
@@ -128,6 +130,7 @@ const App: React.FC = () => {
             onScore={handleScore} 
             onLives={setLives}
             onGameOver={handleGameOver}
+            onLevel={setLevel}
             resetTrigger={resetTrigger}
           />
 
@@ -142,6 +145,10 @@ const App: React.FC = () => {
                      <PixelHeart key={i} className="animate-pulse" />
                    ))}
                  </div>
+               </div>
+               <div className="flex items-center">
+                 <span className="text-[8px] md:text-[10px] mr-2 text-gray-300">LEVEL:</span>
+                 <span className="text-[8px] md:text-[10px] text-white">{level.toString().padStart(2, '0')}</span>
                </div>
              </div>
              

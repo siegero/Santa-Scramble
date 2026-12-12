@@ -6,10 +6,11 @@ interface GameCanvasProps {
   onScore: (score: number) => void;
   onLives: (lives: number) => void;
   onGameOver: () => void;
+  onLevel: (level: number) => void;
   resetTrigger: number; // Increment to reset
 }
 
-export const GameCanvas: React.FC<GameCanvasProps> = ({ onScore, onLives, onGameOver, resetTrigger }) => {
+export const GameCanvas: React.FC<GameCanvasProps> = ({ onScore, onLives, onGameOver, onLevel, resetTrigger }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<GameEngine | null>(null);
 
@@ -19,7 +20,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onScore, onLives, onGame
     engineRef.current = new GameEngine(containerRef.current, {
       onScore,
       onLives,
-      onGameOver
+      onGameOver,
+      onLevel
     });
 
     const handleResize = () => {

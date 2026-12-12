@@ -1,11 +1,17 @@
 
 import * as THREE from 'three';
 import { SPRITES, COLORS, GLOBAL_PALETTE } from '../constants';
+import { SANTA_FRAMES, SANTA_PALETTE } from './santaSprites';
+import { SNOWMAN_FRAMES, SNOWMAN_PALETTE } from './snowmanSprites';
+import { REINDEER_FRAMES, REINDEER_PALETTE } from './reindeerSprites';
 
 export const createTextures = (): Record<string, THREE.Texture> => {
   const textures: Record<string, THREE.Texture> = {};
 
-  const drawSprite = (matrix: number[][]) => {
+  const drawSprite = (
+    matrix: (number | string)[][],
+    palette: Record<number | string, string> = GLOBAL_PALETTE
+  ) => {
     const size = 16;
     const scale = 4; // Upscale for crispness
     const canvas = document.createElement('canvas');
@@ -16,8 +22,8 @@ export const createTextures = (): Record<string, THREE.Texture> => {
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
         const colorIndex = matrix[y]?.[x] || 0;
-        if (colorIndex !== 0 && GLOBAL_PALETTE[colorIndex]) {
-          ctx.fillStyle = GLOBAL_PALETTE[colorIndex];
+        if (colorIndex !== 0 && palette[colorIndex]) {
+          ctx.fillStyle = palette[colorIndex];
           ctx.fillRect(x * scale, y * scale, scale, scale);
         }
       }
@@ -29,17 +35,18 @@ export const createTextures = (): Record<string, THREE.Texture> => {
     return tex;
   };
 
+  // Character-art sprites (Santa, snowman, reindeer) each have their own palette; '.' is transparent
+  const drawPixelArt = (frames: Record<string, string[]>, palette: Record<string, string>) => {
+    for (const [key, rows] of Object.entries(frames)) {
+      textures[key] = drawSprite(rows.map(row => row.split('').map(ch => (ch === '.' ? 0 : ch))), palette);
+    }
+  };
+  drawPixelArt(SANTA_FRAMES, SANTA_PALETTE);
+  drawPixelArt(SNOWMAN_FRAMES, SNOWMAN_PALETTE);
+  drawPixelArt(REINDEER_FRAMES, REINDEER_PALETTE);
+
   // Generate standard textures
-  textures['santa_idle'] = drawSprite(SPRITES.SANTA_IDLE);
-  textures['santa_run_0'] = drawSprite(SPRITES.SANTA_RUN_0);
-  textures['santa_run_1'] = drawSprite(SPRITES.SANTA_RUN_1);
-  textures['santa_jump'] = drawSprite(SPRITES.SANTA_JUMP);
-  textures['santa_climb_0'] = drawSprite(SPRITES.SANTA_CLIMB_0);
-  textures['santa_climb_1'] = drawSprite(SPRITES.SANTA_CLIMB_1);
   
-  textures['reindeer_0'] = drawSprite(SPRITES.REINDEER_0);
-  textures['reindeer_1'] = drawSprite(SPRITES.REINDEER_1);
-  textures['snowman'] = drawSprite(SPRITES.SNOWMAN);
   
   // Register the 2 tree variants
   textures['tree_0'] = drawSprite(SPRITES.TREE_0);
@@ -65,8 +72,9 @@ export const createTextures = (): Record<string, THREE.Texture> => {
   });
 
   // Alias for backward compatibility
-  textures['santa'] = textures['santa_idle'];
+  textures['santa'] = textures['santa_idle_0'];
   textures['reindeer'] = textures['reindeer_0'];
+  textures['snowman'] = textures['snowman_0'];
   textures['gift'] = textures['gift_red'];
   textures['tree'] = textures['tree_0']; // Default fallback
 

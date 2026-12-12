@@ -9,6 +9,9 @@ import {
 } from '../constants';
 import { EntityType, Rect } from '../types';
 import { generateLevel } from './LevelGenerator';
+import { SANTA_RUN_FRAMES } from '../utils/santaSprites';
+import { SNOWMAN_FRAME_COUNT } from '../utils/snowmanSprites';
+import { REINDEER_FRAME_COUNT } from '../utils/reindeerSprites';
 
 interface Entity {
   id: number;
@@ -24,6 +27,7 @@ interface Entity {
   animFrame: number;
   animTimer: number;
   lights?: THREE.Group; // Group of blinking lights for trees
+  currentAnim?: string; // Player animation currently playing
   ladderChoice?: { hole: Rect; drop: boolean } | null; // Enemy's decision at the ladder hole it is over
 }
 
@@ -65,9 +69,11 @@ export class GameEngine {
   private onScoreUpdate: (score: number) => void;
   private onLivesUpdate: (lives: number) => void;
   private onGameOver: () => void;
+  private onLevelUpdate: (level: number) => void;
 
   private score = 0;
   private lives = 3;
+  private level = 1;
   private spawnPoint = { x: 0, y: 0 };
 
   // Shared geometries
@@ -80,13 +86,15 @@ export class GameEngine {
     callbacks: {
       onScore: (s: number) => void,
       onLives: (l: number) => void,
-      onGameOver: () => void
+      onGameOver: () => void,
+      onLevel: (level: number) => void
     }
   ) {
     this.container = container;
     this.onScoreUpdate = callbacks.onScore;
     this.onLivesUpdate = callbacks.onLives;
     this.onGameOver = callbacks.onGameOver;
+    this.onLevelUpdate = callbacks.onLevel;
 
     // Init Three
     this.scene = new THREE.Scene();
@@ -190,12 +198,12 @@ export class GameEngine {
         const pos = { x: x * TILE_SIZE, y: y * TILE_SIZE };
 
         if (char === '@') {
-          this.player = this.createEntity(pos.x, pos.y, EntityType.PLAYER, 'santa_idle');
+          this.player = this.createEntity(pos.x, pos.y, EntityType.PLAYER, 'santa_idle_0');
           this.spawnPoint = { x: this.player.rect.x, y: this.player.rect.y };
         } else if (char === 'R') {
           this.createEntity(pos.x, pos.y, EntityType.ENEMY_REINDEER, 'reindeer_0');
         } else if (char === 'S') {
-          this.createEntity(pos.x, pos.y, EntityType.ENEMY_SNOWMAN, 'snowman');
+          this.createEntity(pos.x, pos.y, EntityType.ENEMY_SNOWMAN, 'snowman_0');
         }
       }
     }
@@ -536,12 +544,14 @@ export class GameEngine {
         this.moveEntity(entity, dt, this.ladderHoleBlockers(entity));
         this.constrainToWorld(entity);
         
-        if (entity.type === EntityType.ENEMY_REINDEER) {
+        {
+            const isReindeer = entity.type === EntityType.ENEMY_REINDEER;
             entity.animTimer += dt;
-            if (entity.animTimer > 0.15) {
+            // Reindeer gallop quickly; snowmen waddle a little slower
+            if (entity.animTimer > (isReindeer ? 0.1 : 0.14)) {
                 entity.animTimer = 0;
-                entity.animFrame = (entity.animFrame + 1) % 2;
-                const texKey = `reindeer_${entity.animFrame}`;
+                entity.animFrame = (entity.animFrame + 1) % (isReindeer ? REINDEER_FRAME_COUNT : SNOWMAN_FRAME_COUNT);
+                const texKey = isReindeer ? `reindeer_${entity.animFrame}` : `snowman_${entity.animFrame}`;
                 const mat = entity.mesh.material as THREE.MeshBasicMaterial;
                 if (mat.map !== this.textures[texKey]) {
                     mat.map = this.textures[texKey];
@@ -564,45 +574,62 @@ export class GameEngine {
     if (gifts.length === 0 && this.entities.length > 0) {
         this.score += 1000;
         this.onScoreUpdate(this.score);
+        this.level++;
+        this.onLevelUpdate(this.level);
         this.initLevel();
     }
   }
 
+  // Advances the player's animation timer and returns the frame index within a cycle
+  private stepAnimation(dt: number, frameTime: number, frameCount: number): number {
+    const p = this.player!;
+    p.animTimer += dt;
+    if (p.animTimer > frameTime) {
+      p.animTimer = 0;
+      p.animFrame = (p.animFrame + 1) % frameCount;
+    }
+    return p.animFrame % frameCount;
+  }
+
   private updatePlayerAnimation(dt: number) {
     if (!this.player) return;
+    const p = this.player;
 
-    let textureKey = 'santa_idle';
-    const isMovingX = Math.abs(this.player.velocity.x) > 10;
-    const isMovingY = Math.abs(this.player.velocity.y) > 10;
+    const isMovingX = Math.abs(p.velocity.x) > 10;
+    const isMovingY = Math.abs(p.velocity.y) > 10;
+    const anim = p.onLadder && isMovingY ? 'climb'
+      : p.onLadder && !isMovingX ? 'climb'
+      : !p.grounded && !p.onLadder ? (p.velocity.y > 0 ? 'jump' : 'fall')
+      : isMovingX ? 'run'
+      : 'idle';
 
-    if (this.player.onLadder) {
-        const animSpeed = 0.1;
-        if (isMovingY) {
-            this.player.animTimer += dt;
-            if (this.player.animTimer > animSpeed) {
-                this.player.animTimer = 0;
-                this.player.animFrame = (this.player.animFrame + 1) % 2;
-            }
-        }
-        textureKey = `santa_climb_${this.player.animFrame}`;
-        this.player.mesh.scale.x = 1;
-    } else if (!this.player.grounded) {
-        textureKey = 'santa_jump';
-        this.player.mesh.scale.x = this.player.direction;
-    } else if (isMovingX) {
-        const animSpeed = 0.12;
-        this.player.animTimer += dt;
-        if (this.player.animTimer > animSpeed) {
-            this.player.animTimer = 0;
-            this.player.animFrame = (this.player.animFrame + 1) % 2;
-        }
-        textureKey = `santa_run_${this.player.animFrame}`;
-        this.player.mesh.scale.x = this.player.direction;
-    } else {
-        textureKey = 'santa_idle';
-        this.player.animFrame = 0;
-        this.player.animTimer = 0;
-        this.player.mesh.scale.x = this.player.direction;
+    // Restart the cycle when switching between animations
+    if (p.currentAnim !== anim) {
+      p.currentAnim = anim;
+      p.animFrame = 0;
+      p.animTimer = 0;
+    }
+
+    let textureKey: string;
+    switch (anim) {
+      case 'climb':
+        // Only animate while actually climbing
+        textureKey = `santa_climb_${isMovingY ? this.stepAnimation(dt, 0.12, 2) : p.animFrame % 2}`;
+        p.mesh.scale.x = 1;
+        break;
+      case 'run':
+        textureKey = `santa_run_${this.stepAnimation(dt, 0.085, SANTA_RUN_FRAMES)}`;
+        p.mesh.scale.x = p.direction;
+        break;
+      case 'jump':
+      case 'fall':
+        textureKey = `santa_${anim}`;
+        p.mesh.scale.x = p.direction;
+        break;
+      default:
+        // Slow breathing while standing still
+        textureKey = `santa_idle_${this.stepAnimation(dt, 0.55, 2)}`;
+        p.mesh.scale.x = p.direction;
     }
 
     const mat = this.player.mesh.material as THREE.MeshBasicMaterial;
@@ -735,8 +762,10 @@ export class GameEngine {
   public reset() {
       this.score = 0;
       this.lives = 3;
+      this.level = 1;
       this.onScoreUpdate(0);
       this.onLivesUpdate(3);
+      this.onLevelUpdate(1);
       this.initLevel();
       this.isRunning = true;
       this.loop();
