@@ -4,7 +4,7 @@ import { InputManager } from './InputManager';
 import { createTextures } from '../utils/assetGenerator';
 import { 
   TILE_SIZE, WORLD_WIDTH, WORLD_HEIGHT, GRAVITY, JUMP_FORCE, 
-  MOVE_SPEED, COLORS, CLIMB_SPEED, ENEMY_SPEED, SPRITES, GAME_SPEED, GIFT_SCALE,
+  MOVE_SPEED, COLORS, CLIMB_SPEED, ENEMY_SPEED, GAME_SPEED,
   ENEMY_HITBOX_HEIGHT, ENEMY_LADDER_DROP_CHANCE
 } from '../constants';
 import { EntityType, Rect } from '../types';
@@ -12,6 +12,10 @@ import { generateLevel } from './LevelGenerator';
 import { SANTA_RUN_FRAMES } from '../utils/santaSprites';
 import { SNOWMAN_FRAME_COUNT } from '../utils/snowmanSprites';
 import { REINDEER_FRAME_COUNT } from '../utils/reindeerSprites';
+import { generateTree, lightBrightness, MIN_TREE_HEIGHT, BlinkMode } from '../utils/treeSprites';
+import { pixelArtTexture } from '../utils/assetGenerator';
+import { generateGift } from '../utils/giftSprites';
+import { generateLadder } from '../utils/ladderSprites';
 
 interface Entity {
   id: number;
@@ -27,6 +31,10 @@ interface Entity {
   animFrame: number;
   animTimer: number;
   lights?: THREE.Group; // Group of blinking lights for trees
+  lightMode?: BlinkMode;
+  lightSpeed?: number;
+  giftFrames?: [THREE.Texture, THREE.Texture]; // Gift's plain and sparkle textures
+  glintPeriod?: number; // Seconds between a gift's sparkles
   currentAnim?: string; // Player animation currently playing
   ladderChoice?: { hole: Rect; drop: boolean } | null; // Enemy's decision at the ladder hole it is over
 }
@@ -58,6 +66,7 @@ export class GameEngine {
   private solids: Rect[] = [];
   private ladders: Rect[] = [];
   private ladderHoles: Rect[] = [];
+  private ladderMeshes: THREE.Mesh[] = []; // One generated sprite per ladder, freed when the level changes
   private particles: Particle[] = [];
   private snowParticles: SnowParticle[] = [];
   
@@ -80,6 +89,7 @@ export class GameEngine {
   private particleGeo = new THREE.PlaneGeometry(3, 3);
   private snowGeo = new THREE.PlaneGeometry(2, 2);
   private lightGeo = new THREE.PlaneGeometry(1, 1);
+  private haloGeo = new THREE.PlaneGeometry(3, 3);
 
   constructor(
     container: HTMLDivElement, 
@@ -156,7 +166,17 @@ export class GameEngine {
   }
 
   private initLevel() {
-    this.entities.forEach(e => this.scene.remove(e.mesh));
+    this.ladderMeshes.forEach(m => {
+      (m.material as THREE.MeshBasicMaterial).map?.dispose();
+      (m.material as THREE.Material).dispose();
+      m.geometry.dispose();
+    });
+    this.ladderMeshes = [];
+    this.entities.forEach(e => {
+      this.scene.remove(e.mesh);
+      if (e.lights) this.disposeTree(e);
+      if (e.giftFrames) this.disposeGift(e);
+    });
     this.particles.forEach(p => this.scene.remove(p.mesh));
     this.scene.children = this.scene.children.filter(child => 
         child instanceof THREE.GridHelper || 
@@ -181,7 +201,8 @@ export class GameEngine {
           this.createTile(pos.x, pos.y, 'floor');
           this.solids.push({ x: pos.x, y: pos.y, w: TILE_SIZE, h: TILE_SIZE });
         } else if (char === 'H') {
-          this.createTile(pos.x, pos.y, 'ladder');
+          // Drawn once per ladder below; each cell is still climbable on its own
+          if (mapTemplate[y - 1]?.[x] !== 'H') this.createLadder(x, y, mapTemplate);
           this.ladders.push({ x: pos.x + 4, y: pos.y, w: 8, h: TILE_SIZE });
           // A ladder cell inside a floor row leaves a hole enemies can fall through
           if (row[x - 1] === '#' || row[x + 1] === '#') {
@@ -208,7 +229,6 @@ export class GameEngine {
       }
     }
 
-    const giftVariants = ['gift_red', 'gift_green', 'gift_orange', 'gift_blue', 'gift_purple', 'gift_yellow', 'gift_teal'];
     const allFloorLevels: { y: number; spots: number[] }[] = [];
     for (let y = 1; y < mapTemplate.length; y++) {
         const spots: number[] = [];
@@ -234,8 +254,7 @@ export class GameEngine {
     for (const level of shuffledReachableLevels) {
         if (giftsPlaced < totalGiftsCount) {
             const randomX = level.spots[Math.floor(Math.random() * level.spots.length)];
-            const randomGiftKey = giftVariants[Math.floor(Math.random() * giftVariants.length)];
-            this.createEntity(randomX * TILE_SIZE, level.y * TILE_SIZE, EntityType.GIFT, randomGiftKey);
+            this.createGift(randomX * TILE_SIZE, level.y * TILE_SIZE);
             occupiedPositions.add(`${randomX},${level.y}`);
             giftsPlaced++;
         }
@@ -254,37 +273,166 @@ export class GameEngine {
     for (let i = 0; i < remainingGiftsNeeded && extraCandidateSpots.length > 0; i++) {
         const index = Math.floor(Math.random() * extraCandidateSpots.length);
         const spot = extraCandidateSpots.splice(index, 1)[0];
-        const randomGiftKey = giftVariants[Math.floor(Math.random() * giftVariants.length)];
-        this.createEntity(spot.x * TILE_SIZE, spot.y * TILE_SIZE, EntityType.GIFT, randomGiftKey);
+        this.createGift(spot.x * TILE_SIZE, spot.y * TILE_SIZE);
         occupiedPositions.add(`${spot.x},${spot.y}`);
         giftsPlaced++;
     }
 
-    // Procedural Trees with randomization across available variants
+    // Procedural trees: each one unique, kept clear of ladders and of each other
+    const worldPxW = WORLD_WIDTH * TILE_SIZE;
     for (let y = 1; y < mapTemplate.length; y++) {
-      let treesOnThisFloor = 0;
       const row = mapTemplate[y];
+      if (!mapTemplate[y - 1].includes('#')) continue;
+
+      // Room up to the next floor above (or the top of the world), with a little margin
+      let ceilingRow = mapTemplate.length;
+      for (let yy = y; yy < mapTemplate.length; yy++) {
+        if (mapTemplate[yy].includes('#')) { ceilingRow = yy; break; }
+      }
+      const maxHeight = Math.min(40, (ceilingRow - y) * TILE_SIZE - 6);
+      if (maxHeight < MIN_TREE_HEIGHT) continue;
+
       const availableX: number[] = [];
       for (let x = 0; x < row.length; x++) {
-        const charBelow = mapTemplate[y - 1][x];
         const isOccupiedByGift = occupiedPositions.has(`${x},${y}`);
-        const isCoreChar = ['@', 'R', 'S'].includes(mapTemplate[y][x]);
-        if (row[x] === ' ' && charBelow === '#' && !isOccupiedByGift && !isCoreChar) availableX.push(x);
+        const isCoreChar = ['@', 'R', 'S'].includes(row[x]);
+        if (row[x] === ' ' && mapTemplate[y - 1][x] === '#' && !isOccupiedByGift && !isCoreChar) availableX.push(x);
       }
       for (let i = availableX.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
         [availableX[i], availableX[j]] = [availableX[j], availableX[i]];
       }
+
+      const spans: { left: number; right: number }[] = [];
       for (const x of availableX) {
-        if (treesOnThisFloor < 4) {
-          if (Math.random() < 0.25) { 
-            const treeVariant = Math.floor(Math.random() * 2);
-            this.createEntity(x * TILE_SIZE, y * TILE_SIZE, EntityType.DECORATION, `tree_${treeVariant}`);
-            treesOnThisFloor++;
+        if (spans.length >= 4) break;
+        if (Math.random() >= 0.3) continue;
+        const tree = generateTree(maxHeight);
+        const left = x * TILE_SIZE + TILE_SIZE / 2 - tree.width / 2;
+        const right = left + tree.width;
+        if (left < 0 || right > worldPxW) continue;
+        // No ladders behind the tree, in any row it reaches
+        const firstCol = Math.floor(left / TILE_SIZE);
+        const lastCol = Math.floor((right - 1) / TILE_SIZE);
+        const topRow = y + Math.ceil(tree.height / TILE_SIZE) - 1;
+        let blocked = false;
+        for (let ry = y; ry <= topRow && !blocked; ry++) {
+          for (let cx = firstCol; cx <= lastCol; cx++) {
+            if (mapTemplate[ry]?.[cx] === 'H') blocked = true;
           }
         }
+        // Keep at least 2 px between trees
+        if (blocked || spans.some(sp => left < sp.right + 2 && right > sp.left - 2)) continue;
+        spans.push({ left, right });
+        this.createTree(x * TILE_SIZE + TILE_SIZE / 2, y * TILE_SIZE, tree);
       }
     }
+  }
+
+  // Places a generated tree with its bottom centre at (centerX, floorY)
+  private createTree(centerX: number, floorY: number, tree: ReturnType<typeof generateTree>) {
+    const mat = new THREE.MeshBasicMaterial({ map: pixelArtTexture(tree.rows, tree.palette), transparent: true });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(tree.width, tree.height), mat);
+    // Behind ladders, gifts and characters
+    mesh.position.set(centerX, floorY + tree.height / 2, -0.5);
+    this.scene.add(mesh);
+
+    const lightsGroup = new THREE.Group();
+    const { spots, colors } = tree.lights;
+    spots.forEach((spot, i) => {
+      const color = colors[i % colors.length];
+      const bulb = new THREE.Mesh(this.lightGeo, new THREE.MeshBasicMaterial({ color, transparent: true }));
+      // Sprite pixel (x, y from top) to the mesh's local coordinates (origin at its centre)
+      bulb.position.set(spot.x + 0.5 - tree.width / 2, tree.height / 2 - (spot.y + 0.5), 0.2);
+      // A soft glow around each bulb
+      const halo = new THREE.Mesh(this.haloGeo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.3 }));
+      halo.position.z = -0.1;
+      bulb.add(halo);
+      bulb.userData = { phase: Math.random() * Math.PI * 2, index: i, halo };
+      lightsGroup.add(bulb);
+    });
+    mesh.add(lightsGroup);
+
+    this.entities.push({
+      id: ++this.entityIdCounter,
+      type: EntityType.DECORATION,
+      mesh,
+      rect: { x: centerX - tree.width / 2, y: floorY, w: tree.width, h: tree.height },
+      velocity: { x: 0, y: 0 },
+      grounded: true,
+      onLadder: false,
+      direction: 1,
+      animFrame: 0,
+      animTimer: 0,
+      lights: lightsGroup,
+      lightMode: tree.lights.mode,
+      lightSpeed: tree.lights.speed,
+    });
+  }
+
+  // Places a generated gift on the tile at (x, y). It is drawn at its own pixel size,
+  // but the whole tile counts for picking it up.
+  private createGift(x: number, y: number) {
+    const gift = generateGift();
+    const frames: [THREE.Texture, THREE.Texture] = [
+      pixelArtTexture(gift.frames[0], gift.palette),
+      pixelArtTexture(gift.frames[1], gift.palette),
+    ];
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(gift.width, gift.height),
+      new THREE.MeshBasicMaterial({ map: frames[0], transparent: true })
+    );
+    mesh.position.set(x + TILE_SIZE / 2, y + gift.height / 2, 0.5);
+    this.scene.add(mesh);
+
+    this.entities.push({
+      id: ++this.entityIdCounter,
+      type: EntityType.GIFT,
+      mesh,
+      rect: { x, y, w: TILE_SIZE, h: TILE_SIZE },
+      velocity: { x: 0, y: 0 },
+      grounded: true,
+      onLadder: false,
+      direction: 1,
+      animFrame: 0,
+      // Start each gift at a different point so they don't all sparkle together
+      animTimer: Math.random() * 3,
+      giftFrames: frames,
+      glintPeriod: 2.5 + Math.random() * 2,
+    });
+  }
+
+  private disposeGift(entity: Entity) {
+    entity.giftFrames?.forEach(tex => tex.dispose());
+    (entity.mesh.material as THREE.Material).dispose();
+    entity.mesh.geometry.dispose();
+  }
+
+  private disposeTree(entity: Entity) {
+    const mat = entity.mesh.material as THREE.MeshBasicMaterial;
+    mat.map?.dispose();
+    mat.dispose();
+    entity.mesh.geometry.dispose();
+    entity.lights?.children.forEach(child => {
+      const bulb = child as THREE.Mesh;
+      (bulb.material as THREE.Material).dispose();
+      ((bulb.userData.halo as THREE.Mesh).material as THREE.Material).dispose();
+    });
+  }
+
+  // Draws the whole ladder that starts at map cell (col, bottomRow) and runs upwards
+  private createLadder(col: number, bottomRow: number, map: string[]) {
+    let cells = 0;
+    while (map[bottomRow + cells]?.[col] === 'H') cells++;
+    const height = cells * TILE_SIZE;
+    const ladder = generateLadder(height);
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(TILE_SIZE, height),
+      new THREE.MeshBasicMaterial({ map: pixelArtTexture(ladder.rows, ladder.palette), transparent: true })
+    );
+    mesh.position.set(col * TILE_SIZE + TILE_SIZE / 2, bottomRow * TILE_SIZE + height / 2, 0);
+    this.scene.add(mesh);
+    this.ladderMeshes.push(mesh);
   }
 
   private createTile(x: number, y: number, textureKey: string) {
@@ -309,12 +457,6 @@ export class GameEngine {
     
     if (type === EntityType.DECORATION || type === EntityType.GIFT) {
         mesh.position.z = 0.5;
-    }
-
-    if (type === EntityType.GIFT) {
-        // Shrink the gift and keep it resting on the floor
-        mesh.scale.set(GIFT_SCALE, GIFT_SCALE, 1);
-        mesh.position.y -= (TILE_SIZE * (1 - GIFT_SCALE)) / 2;
     }
 
     this.scene.add(mesh);
@@ -344,57 +486,8 @@ export class GameEngine {
         entity.rect.h = ENEMY_HITBOX_HEIGHT;
     }
 
-    if (type === EntityType.DECORATION && textureKey.startsWith('tree')) {
-      this.addBlinkingLightsToTree(entity, textureKey);
-    }
-
     this.entities.push(entity);
     return entity;
-  }
-
-  private addBlinkingLightsToTree(entity: Entity, textureKey: string) {
-    const spriteKey = textureKey.toUpperCase() as keyof typeof SPRITES;
-    const matrix = SPRITES[spriteKey];
-    if (!matrix) return;
-
-    const validPositions: {x: number, y: number}[] = [];
-    for (let r = 0; r < matrix.length; r++) {
-      for (let c = 0; c < matrix[r].length; c++) {
-        if (matrix[r][c] === 7) { // 7 is Green (Leaves)
-          validPositions.push({ x: c, y: r });
-        }
-      }
-    }
-
-    if (validPositions.length === 0) return;
-
-    const lightsGroup = new THREE.Group();
-    const lightColors = [COLORS.RED, COLORS.YELLOW, COLORS.TEAL, COLORS.PINK, COLORS.BLUE];
-    const lightCount = 6 + Math.floor(Math.random() * 4);
-
-    for (let i = 0; i < lightCount; i++) {
-      const idx = Math.floor(Math.random() * validPositions.length);
-      const pos = validPositions.splice(idx, 1)[0];
-      
-      const color = lightColors[Math.floor(Math.random() * lightColors.length)];
-      const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 1 });
-      const lightMesh = new THREE.Mesh(this.lightGeo, mat);
-
-      // Convert grid coordinates (0-15) to local plane coordinates (-7.5 to 7.5)
-      // Plane is TILE_SIZE x TILE_SIZE (16x16)
-      const lx = pos.x - 7.5;
-      const ly = 7.5 - pos.y;
-      
-      lightMesh.position.set(lx, ly, 0.1);
-      // Store random phase for blinking
-      lightMesh.userData.blinkPhase = Math.random() * Math.PI * 2;
-      lightMesh.userData.blinkSpeed = 3 + Math.random() * 5;
-
-      lightsGroup.add(lightMesh);
-    }
-
-    entity.lights = lightsGroup;
-    entity.mesh.add(lightsGroup);
   }
 
   private spawnExplosion(x: number, y: number) {
@@ -507,20 +600,27 @@ export class GameEngine {
     for (const entity of this.entities) {
       // Update tree lights blinking
       if (entity.lights) {
+        const count = entity.lights.children.length;
         entity.lights.children.forEach((light: THREE.Object3D) => {
-          const l = light as THREE.Mesh;
-          const phase = l.userData.blinkPhase;
-          const speed = l.userData.blinkSpeed;
-          // Blinking effect: sudden on/off logic
-          const val = Math.sin((now / 1000) * speed + phase);
-          const mat = l.material as THREE.MeshBasicMaterial;
-          mat.opacity = val > 0.3 ? 1 : 0;
+          const bulb = light as THREE.Mesh;
+          const { phase, index, halo } = bulb.userData;
+          const b = lightBrightness(entity.lightMode!, now / 1000, entity.lightSpeed!, phase, index, count);
+          (bulb.material as THREE.MeshBasicMaterial).opacity = b;
+          ((halo as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = b * 0.3;
         });
       }
 
       if (entity === this.player) continue;
 
       if (entity.type === EntityType.GIFT) {
+          // A short sparkle on the lid every few seconds
+          entity.animTimer = (entity.animTimer + dt) % entity.glintPeriod!;
+          const frame = entity.giftFrames![entity.animTimer < 0.2 ? 1 : 0];
+          const giftMat = entity.mesh.material as THREE.MeshBasicMaterial;
+          if (giftMat.map !== frame) {
+              giftMat.map = frame;
+              giftMat.needsUpdate = true;
+          }
           if (this.checkCollision(this.player.rect, entity.rect)) {
               this.score += 100;
               this.onScoreUpdate(this.score);
@@ -756,6 +856,7 @@ export class GameEngine {
 
   private removeEntity(entity: Entity) {
       this.scene.remove(entity.mesh);
+      if (entity.giftFrames) this.disposeGift(entity);
       this.entities = this.entities.filter(e => e !== entity);
   }
   
