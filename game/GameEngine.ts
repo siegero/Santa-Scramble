@@ -27,8 +27,6 @@ interface Entity {
   grounded: boolean;
   onLadder: boolean;
   direction: number; // 1 or -1
-  patrolStart?: number;
-  state?: 'idle' | 'chase' | 'patrol';
   animFrame: number;
   animTimer: number;
   dispose?: () => void; // Frees textures and materials owned only by this entity
@@ -555,8 +553,6 @@ export class GameEngine {
       grounded: false,
       onLadder: false,
       direction: 1,
-      patrolStart: x,
-      state: 'patrol',
       animFrame: 0,
       animTimer: 0
     };
