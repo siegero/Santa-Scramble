@@ -1,16 +1,12 @@
 
 import * as THREE from 'three';
-import { SPRITES, COLORS, GLOBAL_PALETTE } from '../constants';
 import { SANTA_FRAMES, SANTA_PALETTE } from './santaSprites';
 import { SNOWMAN_FRAMES, SNOWMAN_PALETTE } from './snowmanSprites';
 import { REINDEER_FRAMES, REINDEER_PALETTE } from './reindeerSprites';
 
 const SCALE = 4; // Upscale for crispness
 
-const drawSprite = (
-  matrix: (number | string)[][],
-  palette: Record<number | string, string> = GLOBAL_PALETTE
-) => {
+const drawSprite = (matrix: (number | string)[][], palette: Record<number | string, string>) => {
   const height = matrix.length;
   const width = matrix[0]?.length ?? 0;
   const canvas = document.createElement('canvas');
@@ -57,7 +53,6 @@ export const createTextures = (): Record<string, THREE.Texture> => {
   
   
   
-  textures['floor'] = drawSprite(SPRITES.FLOOR);
 
 
   // Alias for backward compatibility

@@ -5,7 +5,7 @@ import { createTextures } from '../utils/assetGenerator';
 import { 
   TILE_SIZE, WORLD_WIDTH, WORLD_HEIGHT, GRAVITY, JUMP_FORCE, 
   MOVE_SPEED, COLORS, CLIMB_SPEED, ENEMY_SPEED, GAME_SPEED,
-  ENEMY_HITBOX_HEIGHT, ENEMY_LADDER_DROP_CHANCE
+  ENEMY_HITBOX_HEIGHT, ENEMY_LADDER_DROP_CHANCE, ENEMY_TURN_DELAY
 } from '../constants';
 import { EntityType, Rect } from '../types';
 import { generateLevel } from './LevelGenerator';
@@ -16,6 +16,7 @@ import { generateTree, lightBrightness, MIN_TREE_HEIGHT, BlinkMode } from '../ut
 import { pixelArtTexture } from '../utils/assetGenerator';
 import { generateGift } from '../utils/giftSprites';
 import { generateLadder } from '../utils/ladderSprites';
+import { generateFloorRow, FLOOR_PALETTE, DRIFT_ROWS, FLOOR_SPRITE_HEIGHT } from '../utils/floorSprites';
 
 interface Entity {
   id: number;
@@ -34,6 +35,7 @@ interface Entity {
   giftFrames?: [THREE.Texture, THREE.Texture]; // Gift's plain and sparkle textures
   glintPeriod?: number; // Seconds between a gift's sparkles
   currentAnim?: string; // Player animation currently playing
+  turnTimer?: number; // How long an enemy has known Santa is behind it
   ladderChoice?: { hole: Rect; drop: boolean } | null; // Enemy's decision at the ladder hole it is over
 }
 
@@ -104,8 +106,7 @@ export class GameEngine {
   private tileGeo = new THREE.PlaneGeometry(TILE_SIZE, TILE_SIZE);
 
   // Batched meshes: many identical small objects drawn in a single draw call each
-  private floorMat!: THREE.MeshBasicMaterial;
-  private floorMesh: THREE.InstancedMesh | null = null;
+  private floorMeshes: THREE.Mesh[] = []; // One generated sprite per floor row
   private snowMesh!: THREE.InstancedMesh;
   private treeLights: TreeLight[] = [];
   private bulbMesh: THREE.InstancedMesh | null = null;
@@ -166,7 +167,6 @@ export class GameEngine {
 
     this.input = new InputManager();
     this.textures = createTextures();
-    this.floorMat = new THREE.MeshBasicMaterial({ map: this.textures['floor'], transparent: true });
 
     this.initLevel();
     this.initSnow();
@@ -215,12 +215,18 @@ export class GameEngine {
       this.scene.remove(p.mesh);
       (p.mesh.material as THREE.Material).dispose();
     });
-    for (const batch of [this.floorMesh, this.bulbMesh, this.haloMesh]) {
+    for (const batch of [this.bulbMesh, this.haloMesh]) {
       if (!batch) continue;
-      if (batch !== this.floorMesh) (batch.material as THREE.Material).dispose();
+      (batch.material as THREE.Material).dispose();
       batch.dispose();
     }
-    this.floorMesh = this.bulbMesh = this.haloMesh = null;
+    this.bulbMesh = this.haloMesh = null;
+    this.floorMeshes.forEach(m => {
+      (m.material as THREE.MeshBasicMaterial).map?.dispose();
+      (m.material as THREE.Material).dispose();
+      m.geometry.dispose();
+    });
+    this.floorMeshes = [];
     this.treeLights = [];
     this.scene.children = this.scene.children.filter(child =>
         child instanceof THREE.GridHelper || child === this.snowMesh
@@ -234,7 +240,6 @@ export class GameEngine {
 
     const mapTemplate = generateLevel().slice().reverse();
 
-    const floorTiles: { x: number; y: number }[] = [];
     for (let y = 0; y < mapTemplate.length; y++) {
       const row = mapTemplate[y];
       for (let x = 0; x < row.length; x++) {
@@ -242,7 +247,6 @@ export class GameEngine {
         const pos = { x: x * TILE_SIZE, y: y * TILE_SIZE };
 
         if (char === '#') {
-          floorTiles.push(pos);
           this.solids.push({ x: pos.x, y: pos.y, w: TILE_SIZE, h: TILE_SIZE });
         } else if (char === 'H') {
           // Drawn once per ladder below; each cell is still climbable on its own
@@ -256,13 +260,10 @@ export class GameEngine {
       }
     }
 
-    // All floor tiles share one texture, so they are drawn as a single instanced mesh
-    this.floorMesh = new THREE.InstancedMesh(this.tileGeo, this.floorMat, floorTiles.length);
-    this.floorMesh.frustumCulled = false;
-    floorTiles.forEach((t, i) => {
-      this.floorMesh!.setMatrixAt(i, this.tmpMatrix.makeTranslation(t.x + TILE_SIZE / 2, t.y + TILE_SIZE / 2, 0));
+    // Each floor row is drawn as one generated sprite (one draw call per row)
+    mapTemplate.forEach((row, y) => {
+      if (row.includes('#')) this.createFloorRow(y, row);
     });
-    this.scene.add(this.floorMesh);
 
     for (let y = 0; y < mapTemplate.length; y++) {
       const row = mapTemplate[y];
@@ -500,7 +501,22 @@ export class GameEngine {
     this.haloMesh.instanceColor!.needsUpdate = true;
   }
 
-  // Draws the whole ladder  // Draws the whole ladder that starts at map cell (col, bottomRow) and runs upwards
+  // Draws the whole ladder  // Draws floor row `rowIndex`. The snow surface lines up with the top of the floor tiles;
+  // drifts rise a little above it and icicles hang below.
+  private createFloorRow(rowIndex: number, row: string) {
+    const floor = generateFloorRow([...row].map(ch => ch === '#'), TILE_SIZE);
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(floor.width, FLOOR_SPRITE_HEIGHT),
+      new THREE.MeshBasicMaterial({ map: pixelArtTexture(floor.rows, FLOOR_PALETTE), transparent: true })
+    );
+    const surfaceY = (rowIndex + 1) * TILE_SIZE;
+    // Slightly in front of ladders so their feet sink into the snow; behind gifts and characters
+    mesh.position.set(floor.width / 2, surfaceY + DRIFT_ROWS - FLOOR_SPRITE_HEIGHT / 2, 0.1);
+    this.scene.add(mesh);
+    this.floorMeshes.push(mesh);
+  }
+
+  // Draws the whole ladder that starts at map cell (col, bottomRow) and runs upwards
   private createLadder(col: number, bottomRow: number, map: string[]) {
     let cells = 0;
     while (map[bottomRow + cells]?.[col] === 'H') cells++;
@@ -701,10 +717,24 @@ export class GameEngine {
         const distY = Math.abs(entity.rect.y - this.player.rect.y);
         const distX = this.player.rect.x - entity.rect.x;
 
-        if (distY < TILE_SIZE && Math.abs(distX) < TILE_SIZE * 8) {
-            entity.direction = Math.sign(distX);
+        const seesPlayer = distY < TILE_SIZE && Math.abs(distX) < TILE_SIZE * 8;
+        const towardPlayer = Math.sign(distX) || entity.direction;
+
+        if (seesPlayer && towardPlayer === entity.direction) {
+            // Santa is ahead: hunt him
+            entity.turnTimer = 0;
             entity.velocity.x = entity.direction * ENEMY_SPEED * 1.2;
+        } else if (seesPlayer) {
+            // Santa is behind (e.g. he jumped over): keep walking for a moment before turning round,
+            // so he can land and run
+            entity.turnTimer = (entity.turnTimer ?? 0) + dt;
+            if (entity.turnTimer >= ENEMY_TURN_DELAY) {
+                entity.direction = towardPlayer;
+                entity.turnTimer = 0;
+            }
+            entity.velocity.x = entity.direction * ENEMY_SPEED;
         } else {
+            entity.turnTimer = 0;
             entity.velocity.x = entity.direction * ENEMY_SPEED;
         }
         
