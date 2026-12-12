@@ -4,9 +4,11 @@ import { InputManager } from './InputManager';
 import { createTextures } from '../utils/assetGenerator';
 import { 
   TILE_SIZE, WORLD_WIDTH, WORLD_HEIGHT, GRAVITY, JUMP_FORCE, 
-  MOVE_SPEED, COLORS, CLIMB_SPEED, ENEMY_SPEED, SPRITES
+  MOVE_SPEED, COLORS, CLIMB_SPEED, ENEMY_SPEED, SPRITES, GAME_SPEED, GIFT_SCALE,
+  ENEMY_HITBOX_HEIGHT, ENEMY_LADDER_DROP_CHANCE
 } from '../constants';
 import { EntityType, Rect } from '../types';
+import { generateLevel } from './LevelGenerator';
 
 interface Entity {
   id: number;
@@ -22,6 +24,7 @@ interface Entity {
   animFrame: number;
   animTimer: number;
   lights?: THREE.Group; // Group of blinking lights for trees
+  ladderChoice?: { hole: Rect; drop: boolean } | null; // Enemy's decision at the ladder hole it is over
 }
 
 interface Particle {
@@ -50,6 +53,7 @@ export class GameEngine {
   private entities: Entity[] = [];
   private solids: Rect[] = [];
   private ladders: Rect[] = [];
+  private ladderHoles: Rect[] = [];
   private particles: Particle[] = [];
   private snowParticles: SnowParticle[] = [];
   
@@ -64,6 +68,7 @@ export class GameEngine {
 
   private score = 0;
   private lives = 3;
+  private spawnPoint = { x: 0, y: 0 };
 
   // Shared geometries
   private particleGeo = new THREE.PlaneGeometry(3, 3);
@@ -154,24 +159,9 @@ export class GameEngine {
     this.particles = [];
     this.solids = [];
     this.ladders = [];
+    this.ladderHoles = [];
 
-    const mapTemplate = [
-      "                         ",
-      "  R  H          R  H     ",
-      "#####H#####   #####H#####",
-      "     H             H     ",
-      "     H      H      H     ",
-      "#####H######H######H#####",
-      "     H      H      H     ",
-      "     H   @  H      H  S  ",
-      " ####H######H######H#### ",
-      "     H      H      H     ",
-      "     H      H   S  H     ",
-      "#####H######H######H#####",
-      "     H             H     ",
-      "  R  H             H  R  ",
-      " ####################### ",
-    ].reverse();
+    const mapTemplate = generateLevel().slice().reverse();
 
     for (let y = 0; y < mapTemplate.length; y++) {
       const row = mapTemplate[y];
@@ -185,6 +175,10 @@ export class GameEngine {
         } else if (char === 'H') {
           this.createTile(pos.x, pos.y, 'ladder');
           this.ladders.push({ x: pos.x + 4, y: pos.y, w: 8, h: TILE_SIZE });
+          // A ladder cell inside a floor row leaves a hole enemies can fall through
+          if (row[x - 1] === '#' || row[x + 1] === '#') {
+            this.ladderHoles.push({ x: pos.x, y: pos.y, w: TILE_SIZE, h: TILE_SIZE });
+          }
         }
       }
     }
@@ -197,6 +191,7 @@ export class GameEngine {
 
         if (char === '@') {
           this.player = this.createEntity(pos.x, pos.y, EntityType.PLAYER, 'santa_idle');
+          this.spawnPoint = { x: this.player.rect.x, y: this.player.rect.y };
         } else if (char === 'R') {
           this.createEntity(pos.x, pos.y, EntityType.ENEMY_REINDEER, 'reindeer_0');
         } else if (char === 'S') {
@@ -308,6 +303,12 @@ export class GameEngine {
         mesh.position.z = 0.5;
     }
 
+    if (type === EntityType.GIFT) {
+        // Shrink the gift and keep it resting on the floor
+        mesh.scale.set(GIFT_SCALE, GIFT_SCALE, 1);
+        mesh.position.y -= (TILE_SIZE * (1 - GIFT_SCALE)) / 2;
+    }
+
     this.scene.add(mesh);
     
     const entity: Entity = {
@@ -328,6 +329,11 @@ export class GameEngine {
     if (type === EntityType.PLAYER || type === EntityType.ENEMY_REINDEER || type === EntityType.ENEMY_SNOWMAN) {
         entity.rect.w = 12;
         entity.rect.x += 2;
+    }
+
+    if (type === EntityType.ENEMY_REINDEER || type === EntityType.ENEMY_SNOWMAN) {
+        // Only the lower body is deadly, so antlers and hats can be brushed when jumping over
+        entity.rect.h = ENEMY_HITBOX_HEIGHT;
     }
 
     if (type === EntityType.DECORATION && textureKey.startsWith('tree')) {
@@ -416,7 +422,7 @@ export class GameEngine {
   private loop = () => {
     if (!this.isRunning) return;
     const now = performance.now();
-    const dt = Math.min((now - this.lastTime) / 1000, 0.1);
+    const dt = Math.min((now - this.lastTime) / 1000, 0.1) * GAME_SPEED;
     this.lastTime = now;
 
     this.update(dt, now);
@@ -527,7 +533,7 @@ export class GameEngine {
         entity.mesh.scale.x = entity.direction;
         entity.velocity.y -= GRAVITY * dt;
 
-        this.moveEntity(entity, dt);
+        this.moveEntity(entity, dt, this.ladderHoleBlockers(entity));
         this.constrainToWorld(entity);
         
         if (entity.type === EntityType.ENEMY_REINDEER) {
@@ -613,24 +619,40 @@ export class GameEngine {
           this.isRunning = false;
           this.onGameOver();
       } else {
-          this.player!.rect.x = TILE_SIZE * 12;
-          this.player!.rect.y = TILE_SIZE * 7; 
+          this.player!.rect.x = this.spawnPoint.x;
+          this.player!.rect.y = this.spawnPoint.y; 
           this.player!.velocity = { x: 0, y: 0 };
           this.syncMesh(this.player!);
       }
   }
 
-  private moveEntity(entity: Entity, dt: number) {
+  // Decides once per ladder hole whether an enemy drops through it; returns the hole as a solid if it walks across
+  private ladderHoleBlockers(entity: Entity): Rect[] {
+    const r = entity.rect;
+    const hole = this.ladderHoles.find(h =>
+      Math.abs(r.y - (h.y + h.h)) < 0.5 && r.x < h.x + h.w && r.x + r.w > h.x
+    );
+    if (!hole) {
+      entity.ladderChoice = null;
+      return [];
+    }
+    if (!entity.ladderChoice || entity.ladderChoice.hole !== hole) {
+      entity.ladderChoice = { hole, drop: Math.random() < ENEMY_LADDER_DROP_CHANCE };
+    }
+    return entity.ladderChoice.drop ? [] : [hole];
+  }
+
+  private moveEntity(entity: Entity, dt: number, extraSolids: Rect[] = []) {
     entity.rect.x += entity.velocity.x * dt;
-    this.handleCollisions(entity, 'x');
+    this.handleCollisions(entity, 'x', extraSolids);
     entity.rect.y += entity.velocity.y * dt;
     entity.grounded = false;
-    this.handleCollisions(entity, 'y');
+    this.handleCollisions(entity, 'y', extraSolids);
     this.syncMesh(entity);
   }
 
-  private handleCollisions(entity: Entity, axis: 'x' | 'y') {
-    for (const solid of this.solids) {
+  private handleCollisions(entity: Entity, axis: 'x' | 'y', extraSolids: Rect[] = []) {
+    for (const solid of extraSolids.length ? [...this.solids, ...extraSolids] : this.solids) {
       if (this.checkCollision(entity.rect, solid)) {
         if (axis === 'x') {
           if (entity.velocity.x > 0) entity.rect.x = solid.x - entity.rect.w;
@@ -672,13 +694,25 @@ export class GameEngine {
   }
 
   private constrainToWorld(entity: Entity) {
+    let hitSide = false;
     if (entity.rect.x < 0) {
         entity.rect.x = 0;
         entity.velocity.x = 0;
+        hitSide = true;
     }
     if (entity.rect.x + entity.rect.w > WORLD_WIDTH * TILE_SIZE) {
         entity.rect.x = WORLD_WIDTH * TILE_SIZE - entity.rect.w;
         entity.velocity.x = 0;
+        hitSide = true;
+    }
+    // An enemy walking into a corner of the bottom floor reappears above the top of the level.
+    // Santa is just stopped by the wall.
+    const isEnemy = entity.type === EntityType.ENEMY_REINDEER || entity.type === EntityType.ENEMY_SNOWMAN;
+    if (isEnemy && hitSide && entity.rect.y <= TILE_SIZE + 0.5) {
+        entity.rect.y = WORLD_HEIGHT * TILE_SIZE;
+        entity.velocity.y = 0;
+        entity.ladderChoice = null;
+        this.syncMesh(entity);
     }
     if (entity.rect.y < 0) {
         if (entity === this.player) this.handlePlayerHit();
