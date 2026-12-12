@@ -30,6 +30,8 @@ const drawSprite = (
   const tex = new THREE.CanvasTexture(canvas);
   tex.magFilter = THREE.NearestFilter;
   tex.minFilter = THREE.NearestFilter;
+  // Pixel art is always drawn with nearest filtering, so mipmaps would be wasted work
+  tex.generateMipmaps = false;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 };

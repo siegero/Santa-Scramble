@@ -30,9 +30,7 @@ interface Entity {
   state?: 'idle' | 'chase' | 'patrol';
   animFrame: number;
   animTimer: number;
-  lights?: THREE.Group; // Group of blinking lights for trees
-  lightMode?: BlinkMode;
-  lightSpeed?: number;
+  dispose?: () => void; // Frees textures and materials owned only by this entity
   giftFrames?: [THREE.Texture, THREE.Texture]; // Gift's plain and sparkle textures
   glintPeriod?: number; // Seconds between a gift's sparkles
   currentAnim?: string; // Player animation currently playing
@@ -47,11 +45,24 @@ interface Particle {
 }
 
 interface SnowParticle {
-  mesh: THREE.Mesh;
+  x: number;
+  y: number;
   speed: number;
   drift: number;
   driftSpeed: number;
   offset: number;
+}
+
+// One bulb in the shared string of tree lights (world position)
+interface TreeLight {
+  x: number;
+  y: number;
+  color: THREE.Color;
+  mode: BlinkMode;
+  speed: number;
+  phase: number;
+  index: number;
+  count: number;
 }
 
 export class GameEngine {
@@ -90,6 +101,24 @@ export class GameEngine {
   private snowGeo = new THREE.PlaneGeometry(2, 2);
   private lightGeo = new THREE.PlaneGeometry(1, 1);
   private haloGeo = new THREE.PlaneGeometry(3, 3);
+  private tileGeo = new THREE.PlaneGeometry(TILE_SIZE, TILE_SIZE);
+
+  // Batched meshes: many identical small objects drawn in a single draw call each
+  private floorMat!: THREE.MeshBasicMaterial;
+  private floorMesh: THREE.InstancedMesh | null = null;
+  private snowMesh!: THREE.InstancedMesh;
+  private treeLights: TreeLight[] = [];
+  private bulbMesh: THREE.InstancedMesh | null = null;
+  private haloMesh: THREE.InstancedMesh | null = null;
+
+  // Scratch objects reused every frame instead of allocating new ones
+  private tmpMatrix = new THREE.Matrix4();
+  private tmpColor = new THREE.Color();
+
+  // Optional performance readout, shown when the page URL contains ?debug
+  private debugEl: HTMLDivElement | null = null;
+  private debugFrames = 0;
+  private debugSince = 0;
 
   constructor(
     container: HTMLDivElement, 
@@ -128,8 +157,16 @@ export class GameEngine {
     this.renderer.domElement.style.imageRendering = 'pixelated';
     container.appendChild(this.renderer.domElement);
 
+    if (new URLSearchParams(window.location.search).has('debug')) {
+      this.debugEl = document.createElement('div');
+      this.debugEl.style.cssText =
+        'position:absolute;left:4px;bottom:4px;z-index:200;font:10px monospace;color:#9f9;background:rgba(0,0,0,.6);padding:2px 4px;pointer-events:none';
+      container.appendChild(this.debugEl);
+    }
+
     this.input = new InputManager();
     this.textures = createTextures();
+    this.floorMat = new THREE.MeshBasicMaterial({ map: this.textures['floor'], transparent: true });
 
     this.initLevel();
     this.initSnow();
@@ -142,27 +179,25 @@ export class GameEngine {
     const worldH = WORLD_HEIGHT * TILE_SIZE;
     const snowCount = 60;
 
+    // All flakes are drawn as one instanced mesh. Each flake's see-through look is baked into
+    // its colour (a mix of white and the background), so no transparency sorting is needed.
+    const background = new THREE.Color(COLORS.BACKGROUND);
+    const white = new THREE.Color(COLORS.WHITE);
+    this.snowMesh = new THREE.InstancedMesh(this.snowGeo, new THREE.MeshBasicMaterial(), snowCount);
+    this.snowMesh.frustumCulled = false;
+    this.snowMesh.position.z = -1;
     for (let i = 0; i < snowCount; i++) {
-      const mat = new THREE.MeshBasicMaterial({ 
-        color: COLORS.WHITE, 
-        transparent: true, 
-        opacity: 0.4 + Math.random() * 0.4 
-      });
-      const mesh = new THREE.Mesh(this.snowGeo, mat);
-      
-      const x = Math.random() * worldW;
-      const y = Math.random() * worldH;
-      mesh.position.set(x, y, -1);
-      this.scene.add(mesh);
-
+      this.snowMesh.setColorAt(i, this.tmpColor.copy(background).lerp(white, 0.4 + Math.random() * 0.4));
       this.snowParticles.push({
-        mesh,
+        x: Math.random() * worldW,
+        y: Math.random() * worldH,
         speed: 12 + Math.random() * 20,
         drift: 10 + Math.random() * 20,
         driftSpeed: 0.8 + Math.random() * 1.5,
         offset: Math.random() * Math.PI * 2
       });
     }
+    this.scene.add(this.snowMesh);
   }
 
   private initLevel() {
@@ -174,13 +209,21 @@ export class GameEngine {
     this.ladderMeshes = [];
     this.entities.forEach(e => {
       this.scene.remove(e.mesh);
-      if (e.lights) this.disposeTree(e);
-      if (e.giftFrames) this.disposeGift(e);
+      e.dispose?.();
     });
-    this.particles.forEach(p => this.scene.remove(p.mesh));
-    this.scene.children = this.scene.children.filter(child => 
-        child instanceof THREE.GridHelper || 
-        this.snowParticles.some(sp => sp.mesh === child)
+    this.particles.forEach(p => {
+      this.scene.remove(p.mesh);
+      (p.mesh.material as THREE.Material).dispose();
+    });
+    for (const batch of [this.floorMesh, this.bulbMesh, this.haloMesh]) {
+      if (!batch) continue;
+      if (batch !== this.floorMesh) (batch.material as THREE.Material).dispose();
+      batch.dispose();
+    }
+    this.floorMesh = this.bulbMesh = this.haloMesh = null;
+    this.treeLights = [];
+    this.scene.children = this.scene.children.filter(child =>
+        child instanceof THREE.GridHelper || child === this.snowMesh
     );
 
     this.entities = [];
@@ -191,6 +234,7 @@ export class GameEngine {
 
     const mapTemplate = generateLevel().slice().reverse();
 
+    const floorTiles: { x: number; y: number }[] = [];
     for (let y = 0; y < mapTemplate.length; y++) {
       const row = mapTemplate[y];
       for (let x = 0; x < row.length; x++) {
@@ -198,7 +242,7 @@ export class GameEngine {
         const pos = { x: x * TILE_SIZE, y: y * TILE_SIZE };
 
         if (char === '#') {
-          this.createTile(pos.x, pos.y, 'floor');
+          floorTiles.push(pos);
           this.solids.push({ x: pos.x, y: pos.y, w: TILE_SIZE, h: TILE_SIZE });
         } else if (char === 'H') {
           // Drawn once per ladder below; each cell is still climbable on its own
@@ -211,6 +255,14 @@ export class GameEngine {
         }
       }
     }
+
+    // All floor tiles share one texture, so they are drawn as a single instanced mesh
+    this.floorMesh = new THREE.InstancedMesh(this.tileGeo, this.floorMat, floorTiles.length);
+    this.floorMesh.frustumCulled = false;
+    floorTiles.forEach((t, i) => {
+      this.floorMesh!.setMatrixAt(i, this.tmpMatrix.makeTranslation(t.x + TILE_SIZE / 2, t.y + TILE_SIZE / 2, 0));
+    });
+    this.scene.add(this.floorMesh);
 
     for (let y = 0; y < mapTemplate.length; y++) {
       const row = mapTemplate[y];
@@ -327,6 +379,7 @@ export class GameEngine {
         this.createTree(x * TILE_SIZE + TILE_SIZE / 2, y * TILE_SIZE, tree);
       }
     }
+    this.buildTreeLights();
   }
 
   // Places a generated tree with its bottom centre at (centerX, floorY)
@@ -337,21 +390,21 @@ export class GameEngine {
     mesh.position.set(centerX, floorY + tree.height / 2, -0.5);
     this.scene.add(mesh);
 
-    const lightsGroup = new THREE.Group();
-    const { spots, colors } = tree.lights;
+    // Bulbs join the level's shared light string (drawn as two instanced meshes)
+    const { spots, colors, mode, speed } = tree.lights;
     spots.forEach((spot, i) => {
-      const color = colors[i % colors.length];
-      const bulb = new THREE.Mesh(this.lightGeo, new THREE.MeshBasicMaterial({ color, transparent: true }));
-      // Sprite pixel (x, y from top) to the mesh's local coordinates (origin at its centre)
-      bulb.position.set(spot.x + 0.5 - tree.width / 2, tree.height / 2 - (spot.y + 0.5), 0.2);
-      // A soft glow around each bulb
-      const halo = new THREE.Mesh(this.haloGeo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.3 }));
-      halo.position.z = -0.1;
-      bulb.add(halo);
-      bulb.userData = { phase: Math.random() * Math.PI * 2, index: i, halo };
-      lightsGroup.add(bulb);
+      this.treeLights.push({
+        // Sprite pixel (x, y from top) to world coordinates
+        x: centerX - tree.width / 2 + spot.x + 0.5,
+        y: floorY + tree.height - (spot.y + 0.5),
+        color: new THREE.Color(colors[i % colors.length]),
+        mode,
+        speed,
+        phase: Math.random() * Math.PI * 2,
+        index: i,
+        count: spots.length,
+      });
     });
-    mesh.add(lightsGroup);
 
     this.entities.push({
       id: ++this.entityIdCounter,
@@ -364,9 +417,11 @@ export class GameEngine {
       direction: 1,
       animFrame: 0,
       animTimer: 0,
-      lights: lightsGroup,
-      lightMode: tree.lights.mode,
-      lightSpeed: tree.lights.speed,
+      dispose: () => {
+        mat.map?.dispose();
+        mat.dispose();
+        mesh.geometry.dispose();
+      },
     });
   }
 
@@ -399,28 +454,53 @@ export class GameEngine {
       animTimer: Math.random() * 3,
       giftFrames: frames,
       glintPeriod: 2.5 + Math.random() * 2,
+      dispose: () => {
+        frames.forEach(tex => tex.dispose());
+        (mesh.material as THREE.Material).dispose();
+        mesh.geometry.dispose();
+      },
     });
   }
 
-  private disposeGift(entity: Entity) {
-    entity.giftFrames?.forEach(tex => tex.dispose());
-    (entity.mesh.material as THREE.Material).dispose();
-    entity.mesh.geometry.dispose();
-  }
-
-  private disposeTree(entity: Entity) {
-    const mat = entity.mesh.material as THREE.MeshBasicMaterial;
-    mat.map?.dispose();
-    mat.dispose();
-    entity.mesh.geometry.dispose();
-    entity.lights?.children.forEach(child => {
-      const bulb = child as THREE.Mesh;
-      (bulb.material as THREE.Material).dispose();
-      ((bulb.userData.halo as THREE.Mesh).material as THREE.Material).dispose();
+  // Creates the instanced meshes for every tree light in the level: bulbs and their glow
+  private buildTreeLights() {
+    const n = this.treeLights.length;
+    if (n === 0) return;
+    this.bulbMesh = new THREE.InstancedMesh(this.lightGeo, new THREE.MeshBasicMaterial(), n);
+    // Additive glow: a dark colour adds nothing, so brightness is just the colour's intensity
+    this.haloMesh = new THREE.InstancedMesh(
+      this.haloGeo,
+      new THREE.MeshBasicMaterial({ transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }),
+      n
+    );
+    this.treeLights.forEach((l, i) => {
+      this.tmpMatrix.makeTranslation(l.x, l.y, 0);
+      this.bulbMesh!.setMatrixAt(i, this.tmpMatrix);
+      this.haloMesh!.setMatrixAt(i, this.tmpMatrix);
     });
+    // In front of the trees (z -0.5), behind everything else
+    this.bulbMesh.position.z = -0.3;
+    this.haloMesh.position.z = -0.4;
+    for (const m of [this.bulbMesh, this.haloMesh]) {
+      m.frustumCulled = false;
+      this.scene.add(m);
+    }
+    this.updateTreeLights(0);
   }
 
-  // Draws the whole ladder that starts at map cell (col, bottomRow) and runs upwards
+  private updateTreeLights(t: number) {
+    if (!this.bulbMesh || !this.haloMesh) return;
+    this.treeLights.forEach((l, i) => {
+      const b = lightBrightness(l.mode, t, l.speed, l.phase, l.index, l.count);
+      // Unlit bulbs stay dimly visible; the glow fades out completely
+      this.bulbMesh!.setColorAt(i, this.tmpColor.copy(l.color).multiplyScalar(0.25 + 0.75 * b));
+      this.haloMesh!.setColorAt(i, this.tmpColor.copy(l.color).multiplyScalar(0.35 * b));
+    });
+    this.bulbMesh.instanceColor!.needsUpdate = true;
+    this.haloMesh.instanceColor!.needsUpdate = true;
+  }
+
+  // Draws the whole ladder  // Draws the whole ladder that starts at map cell (col, bottomRow) and runs upwards
   private createLadder(col: number, bottomRow: number, map: string[]) {
     let cells = 0;
     while (map[bottomRow + cells]?.[col] === 'H') cells++;
@@ -435,19 +515,8 @@ export class GameEngine {
     this.ladderMeshes.push(mesh);
   }
 
-  private createTile(x: number, y: number, textureKey: string) {
-    const geo = new THREE.PlaneGeometry(TILE_SIZE, TILE_SIZE);
-    const mat = new THREE.MeshBasicMaterial({ 
-      map: this.textures[textureKey], 
-      transparent: true 
-    });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(x + TILE_SIZE / 2, y + TILE_SIZE / 2, 0);
-    this.scene.add(mesh);
-  }
-
   private createEntity(x: number, y: number, type: EntityType, textureKey: string): Entity {
-    const geo = new THREE.PlaneGeometry(TILE_SIZE, TILE_SIZE);
+    const geo = this.tileGeo;
     const mat = new THREE.MeshBasicMaterial({ 
       map: this.textures[textureKey], 
       transparent: true 
@@ -528,8 +597,20 @@ export class GameEngine {
 
     this.update(dt, now);
     this.renderer.render(this.scene, this.camera);
+    if (this.debugEl) this.updateDebug(now);
     requestAnimationFrame(this.loop);
   };
+
+  private updateDebug(now: number) {
+    this.debugFrames++;
+    if (now - this.debugSince < 500) return;
+    const fps = (this.debugFrames * 1000) / (now - this.debugSince);
+    const info = this.renderer.info;
+    this.debugEl!.textContent =
+      `${fps.toFixed(0)} fps | ${info.render.calls} draw calls | ${this.scene.children.length} objects | ${info.memory.textures} textures`;
+    this.debugFrames = 0;
+    this.debugSince = now;
+  }
 
   private update(dt: number, now: number) {
     if (!this.player) return;
@@ -570,21 +651,25 @@ export class GameEngine {
 
     const worldW = WORLD_WIDTH * TILE_SIZE;
     const worldH = WORLD_HEIGHT * TILE_SIZE;
-    for (const p of this.snowParticles) {
-      p.mesh.position.y -= p.speed * dt;
-      p.mesh.position.x += Math.sin(now / 1000 * p.driftSpeed + p.offset) * p.drift * dt;
-      
-      if (p.mesh.position.y < -TILE_SIZE) {
-        p.mesh.position.y = worldH + TILE_SIZE;
-        p.mesh.position.x = Math.random() * worldW;
+    this.snowParticles.forEach((p, i) => {
+      p.y -= p.speed * dt;
+      p.x += Math.sin(now / 1000 * p.driftSpeed + p.offset) * p.drift * dt;
+      if (p.y < -TILE_SIZE) {
+        p.y = worldH + TILE_SIZE;
+        p.x = Math.random() * worldW;
       }
-    }
+      this.snowMesh.setMatrixAt(i, this.tmpMatrix.makeTranslation(p.x, p.y, 0));
+    });
+    this.snowMesh.instanceMatrix.needsUpdate = true;
+
+    this.updateTreeLights(now / 1000);
 
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.life -= dt;
       if (p.life <= 0) {
         this.scene.remove(p.mesh);
+        (p.mesh.material as THREE.Material).dispose();
         this.particles.splice(i, 1);
         continue;
       }
@@ -598,18 +683,6 @@ export class GameEngine {
     }
 
     for (const entity of this.entities) {
-      // Update tree lights blinking
-      if (entity.lights) {
-        const count = entity.lights.children.length;
-        entity.lights.children.forEach((light: THREE.Object3D) => {
-          const bulb = light as THREE.Mesh;
-          const { phase, index, halo } = bulb.userData;
-          const b = lightBrightness(entity.lightMode!, now / 1000, entity.lightSpeed!, phase, index, count);
-          (bulb.material as THREE.MeshBasicMaterial).opacity = b;
-          ((halo as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = b * 0.3;
-        });
-      }
-
       if (entity === this.player) continue;
 
       if (entity.type === EntityType.GIFT) {
@@ -617,10 +690,7 @@ export class GameEngine {
           entity.animTimer = (entity.animTimer + dt) % entity.glintPeriod!;
           const frame = entity.giftFrames![entity.animTimer < 0.2 ? 1 : 0];
           const giftMat = entity.mesh.material as THREE.MeshBasicMaterial;
-          if (giftMat.map !== frame) {
-              giftMat.map = frame;
-              giftMat.needsUpdate = true;
-          }
+          if (giftMat.map !== frame) giftMat.map = frame;
           if (this.checkCollision(this.player.rect, entity.rect)) {
               this.score += 100;
               this.onScoreUpdate(this.score);
@@ -653,10 +723,7 @@ export class GameEngine {
                 entity.animFrame = (entity.animFrame + 1) % (isReindeer ? REINDEER_FRAME_COUNT : SNOWMAN_FRAME_COUNT);
                 const texKey = isReindeer ? `reindeer_${entity.animFrame}` : `snowman_${entity.animFrame}`;
                 const mat = entity.mesh.material as THREE.MeshBasicMaterial;
-                if (mat.map !== this.textures[texKey]) {
-                    mat.map = this.textures[texKey];
-                    mat.needsUpdate = true;
-                }
+                if (mat.map !== this.textures[texKey]) mat.map = this.textures[texKey];
             }
         }
 
@@ -670,8 +737,7 @@ export class GameEngine {
       }
     }
     
-    const gifts = this.entities.filter(e => e.type === EntityType.GIFT);
-    if (gifts.length === 0 && this.entities.length > 0) {
+    if (this.entities.length > 0 && !this.entities.some(e => e.type === EntityType.GIFT)) {
         this.score += 1000;
         this.onScoreUpdate(this.score);
         this.level++;
@@ -733,10 +799,7 @@ export class GameEngine {
     }
 
     const mat = this.player.mesh.material as THREE.MeshBasicMaterial;
-    if (mat.map !== this.textures[textureKey]) {
-        mat.map = this.textures[textureKey];
-        mat.needsUpdate = true;
-    }
+    if (mat.map !== this.textures[textureKey]) mat.map = this.textures[textureKey];
   }
 
   private handlePlayerHit() {
@@ -779,7 +842,12 @@ export class GameEngine {
   }
 
   private handleCollisions(entity: Entity, axis: 'x' | 'y', extraSolids: Rect[] = []) {
-    for (const solid of extraSolids.length ? [...this.solids, ...extraSolids] : this.solids) {
+    this.resolveCollisions(entity, axis, this.solids);
+    if (extraSolids.length) this.resolveCollisions(entity, axis, extraSolids);
+  }
+
+  private resolveCollisions(entity: Entity, axis: 'x' | 'y', solids: Rect[]) {
+    for (const solid of solids) {
       if (this.checkCollision(entity.rect, solid)) {
         if (axis === 'x') {
           if (entity.velocity.x > 0) entity.rect.x = solid.x - entity.rect.w;
@@ -856,7 +924,7 @@ export class GameEngine {
 
   private removeEntity(entity: Entity) {
       this.scene.remove(entity.mesh);
-      if (entity.giftFrames) this.disposeGift(entity);
+      entity.dispose?.();
       this.entities = this.entities.filter(e => e !== entity);
   }
   
